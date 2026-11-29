@@ -31,6 +31,7 @@ const SCREEN_DOZE: i32 = 2;
 
 const BACKLIGHT_BRIGHTNESS: &str = "/sys/class/backlight/panel0-backlight/brightness";
 const FALLBACK_BACKLIGHT: u32 = 48;
+const DYNAMIC_FPS: &str = "/sys/class/mi_display/disp-DSI-0/dynamic_fps";
 
 const PANEL_SERVICE: &str = "vendor.oplus.hardware.displaypanelfeature.IDisplayPanelFeature/default";
 const PANEL_DESCRIPTOR: &str = "vendor.oplus.hardware.displaypanelfeature.IDisplayPanelFeature";
@@ -40,8 +41,11 @@ const PANEL_GET_INFO: TransactionCode = 3;
 const AIDL_GET_HASH: TransactionCode = 16777214;
 const AIDL_GET_VERSION: TransactionCode = 16777215;
 
+const FEATURE_AOD_LIGHT: i32 = 7;
 const FEATURE_UDFPS_TYPE: i32 = 211;
 const FEATURE_HBM_CONTROL: i32 = 22;
+const FEATURE_AOD_AREA: i32 = 192;
+const FEATURE_FAKE_AOD: i32 = 213;
 const FEATURE_AOD_SMOOTH: i32 = 217;
 const FEATURE_COLOR_CALIBRATION: i32 = 179;
 const FEATURE_AOD_COMPAT: i32 = 28;
@@ -114,6 +118,7 @@ pub struct OplusFingerprint {
     daemon: Arc<Daemon>,
     state: Mutex<State>,
     backlight_guard: AtomicBool,
+    fps_guard: AtomicBool,
 }
 
 static INSTANCE: OnceLock<Arc<OplusFingerprint>> = OnceLock::new();
@@ -123,6 +128,7 @@ pub fn start(daemon: Arc<Daemon>) -> Arc<OplusFingerprint> {
         daemon,
         state: Mutex::new(State::default()),
         backlight_guard: AtomicBool::new(false),
+        fps_guard: AtomicBool::new(false),
     });
     let _ = INSTANCE.set(Arc::clone(&instance));
     register_panel_service();
@@ -148,6 +154,64 @@ fn read_backlight() -> Option<u32> {
         .trim()
         .parse::<u32>()
         .ok()
+}
+
+fn read_dynamic_fps() -> Option<u32> {
+    std::fs::read_to_string(DYNAMIC_FPS)
+        .ok()?
+        .trim()
+        .parse::<u32>()
+        .ok()
+}
+
+fn read_setting(namespace: &str, key: &str) -> Option<String> {
+    let output = Command::new("/system/bin/settings")
+        .args(["get", namespace, key])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let val = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    if val.is_empty() || val == "null" {
+        None
+    } else {
+        Some(val)
+    }
+}
+
+fn wants_high_refresh_rate() -> bool {
+    if read_setting("secure", "oplus_customize_screen_refresh_rate").as_deref() == Some("2") {
+        return false;
+    }
+    if let Some(peak) = read_setting("system", "peak_refresh_rate")
+        .and_then(|v| v.parse::<f32>().ok())
+    {
+        if peak <= 65.0 {
+            return false;
+        }
+    }
+    true
+}
+
+fn sf_set_active_mode(mode_id: &str) -> bool {
+    Command::new("/system/bin/service")
+        .args(["call", "SurfaceFlinger", "1035", "i32", mode_id])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+fn bounce_display_mode() -> bool {
+    if !sf_set_active_mode("0") {
+        return false;
+    }
+    thread::sleep(Duration::from_millis(45));
+    sf_set_active_mode("1")
 }
 
 fn read_setting_backlight() -> Option<u32> {
@@ -319,6 +383,10 @@ impl OplusFingerprint {
         }
         if check_backlight {
             self.schedule_backlight_restore();
+            self.schedule_refresh_rate_restore();
+        }
+        if value == SCREEN_DOZE {
+            crate::xiaomi_display::aod_doze();
         }
         logi!("screen val={value} auth_reset={reset_auth} arm={should_arm} disarm={should_disarm}");
     }
@@ -361,6 +429,51 @@ impl OplusFingerprint {
                     }
                 }
                 instance.backlight_guard.store(false, Ordering::SeqCst);
+            });
+    }
+
+    fn schedule_refresh_rate_restore(&self) {
+        if self
+            .fps_guard
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            return;
+        }
+        let Some(instance) = global().cloned() else {
+            self.fps_guard.store(false, Ordering::SeqCst);
+            return;
+        };
+        let _ = thread::Builder::new()
+            .name("fps-restore".into())
+            .spawn(move || {
+                for delay_ms in [60u64, 150u64, 280u64] {
+                    thread::sleep(Duration::from_millis(delay_ms));
+                    let screen_state = state_lock(&instance.state).screen_state;
+                    if screen_state == SCREEN_OFF {
+                        break;
+                    }
+                    if screen_state != SCREEN_ON {
+                        continue;
+                    }
+                    match read_dynamic_fps() {
+                        Some(fps) if fps > 60 => break,
+                        Some(60) => {
+                            if !wants_high_refresh_rate() {
+                                break;
+                            }
+                            let ok = bounce_display_mode();
+                            thread::sleep(Duration::from_millis(80));
+                            let after = read_dynamic_fps();
+                            logi!("fps=restore ok={ok} before=60 after={after:?}");
+                            if after.is_some_and(|v| v > 60) {
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                instance.fps_guard.store(false, Ordering::SeqCst);
             });
     }
 
@@ -446,6 +559,7 @@ impl OplusFingerprint {
         }
         self.disarm();
         self.schedule_backlight_restore();
+        self.schedule_refresh_rate_restore();
         logi!("auth result=pass");
     }
 
@@ -606,6 +720,7 @@ pub fn handle_send_fingerprint_cmd(
             logi!("postauth=unlock");
             if let Some(instance) = global() {
                 instance.schedule_backlight_restore();
+                instance.schedule_refresh_rate_restore();
             }
         }
         other => {
@@ -690,9 +805,24 @@ impl Remotable for PanelFeature {
                         }
                         0
                     }
-                    FEATURE_AOD_COMPAT | FEATURE_AOD_SMOOTH => 0,
-                    FEATURE_DOZE_STATE => {
+                    FEATURE_AOD_COMPAT => 0,
+                    FEATURE_AOD_SMOOTH => {
+                        // SmoothTransitionController: 3 = setDisplayStateByCurrentAodStyleType,
+                        // 11 = enterTransitionScreenStateControl. Triggered on all AOD themes
+                        // including Workshop/Wallpaper themes that do not call feature 195.
+                        if value == 3 || value == 11 {
+                            crate::xiaomi_display::aod_doze();
+                        }
+                        0
+                    }
+                    FEATURE_AOD_LIGHT | FEATURE_DOZE_STATE => {
                         if value == 0 || value == 1 {
+                            crate::xiaomi_display::aod_doze();
+                        }
+                        0
+                    }
+                    FEATURE_AOD_AREA | FEATURE_FAKE_AOD => {
+                        if value != 0 {
                             crate::xiaomi_display::aod_doze();
                         }
                         0
