@@ -30,6 +30,7 @@ const SCREEN_ON: i32 = 1;
 const SCREEN_DOZE: i32 = 2;
 
 const BACKLIGHT_BRIGHTNESS: &str = "/sys/class/backlight/panel0-backlight/brightness";
+const DOZE_BRIGHTNESS: &str = "/sys/class/mi_display/disp-DSI-0/doze_brightness";
 const FALLBACK_BACKLIGHT: u32 = 48;
 const DYNAMIC_FPS: &str = "/sys/class/mi_display/disp-DSI-0/dynamic_fps";
 
@@ -42,6 +43,7 @@ const AIDL_GET_HASH: TransactionCode = 16777214;
 const AIDL_GET_VERSION: TransactionCode = 16777215;
 
 const FEATURE_AOD_LIGHT: i32 = 7;
+const FEATURE_AOD_STATE_QUERY: i32 = 20;
 const FEATURE_UDFPS_TYPE: i32 = 211;
 const FEATURE_HBM_CONTROL: i32 = 22;
 const FEATURE_AOD_AREA: i32 = 192;
@@ -776,6 +778,18 @@ impl Remotable for PanelFeature {
                         reply.write(&0i32)?;
                         reply.write(&[AOD_SMOOTH_CAPS][..])?;
                     }
+                    FEATURE_AOD_STATE_QUERY => {
+                        let count = if requested > 0 && requested <= 32 {
+                            requested as usize
+                        } else {
+                            1
+                        };
+                        let values = vec![0i32; count];
+                        write_ok(reply)?;
+                        reply.write(&0i32)?;
+                        reply.write(&values)?;
+                        schedule_static_aod_doze();
+                    }
                     _ => {
                         let count = if requested > 0 && requested <= 32 {
                             requested as usize
@@ -854,6 +868,43 @@ impl Remotable for PanelFeature {
     fn get_class() -> InterfaceClass {
         InterfaceClass::new::<Binder<PanelFeature>>()
     }
+}
+
+fn read_doze_brightness() -> u32 {
+    std::fs::read_to_string(DOZE_BRIGHTNESS)
+        .ok()
+        .and_then(|s| s.trim().parse::<u32>().ok())
+        .unwrap_or(0)
+}
+
+static STATIC_AOD_GUARD: AtomicBool = AtomicBool::new(false);
+
+fn schedule_static_aod_doze() {
+    if STATIC_AOD_GUARD
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return;
+    }
+    let _ = thread::Builder::new()
+        .name("static-aod-doze".into())
+        .spawn(|| {
+            for delay_ms in [400u64, 400u64] {
+                thread::sleep(Duration::from_millis(delay_ms));
+                if read_backlight() != Some(0) {
+                    break;
+                }
+                if read_doze_brightness() == 0 {
+                    crate::xiaomi_display::aod_doze();
+                    if read_doze_brightness() != 0 {
+                        break;
+                    }
+                } else {
+                    break;
+                }
+            }
+            STATIC_AOD_GUARD.store(false, Ordering::SeqCst);
+        });
 }
 
 fn prewarm_panel() {
